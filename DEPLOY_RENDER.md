@@ -101,3 +101,37 @@ The `/generate/lyrics` endpoint inspects the `music_model` field using regular e
 - **Double-Newline Rule (Critical)**: Every section block is strictly separated by two newline characters (`\n\n`) to prevent YuE from looping or scrambling ~30-second audio generation chunks.
 - **Style Caption Strategy**: Space-delimited open-vocabulary tags covering: `[Genre] [Instrument] [Mood] [Gender] [Timbre/Vocal Quality]` (e.g., `devotional bhajan bansuri tabla uplifting male resonant bright vocal`).
 
+---
+
+## 💰 LLM Cost Tracking & Dynamic Rate Configuration
+
+Every task and endpoint that leverages Google Gemini (`gemini-2.5-flash`) calculates real execution time and exact token usage, returning structured cost figures (`cost_usd` and `cost_details`):
+
+- **Default Rates (gemini-2.5-flash)**: Input: `$0.30` per 1M tokens, Output: `$2.50` per 1M tokens.
+- **Dynamic Environment Overrides**:
+  To prevent hardcoded pricing issues or accommodate price adjustments from Google without redeploying code, configure the environment variables:
+  * `GEMINI_INPUT_RATE_PER_1M`: Override input price per 1M tokens (e.g. `0.30`).
+  * `GEMINI_OUTPUT_RATE_PER_1M`: Override output price per 1M tokens (e.g. `2.50`).
+- **Example Response Format**:
+```json
+{
+  "cost_usd": 0.002575,
+  "cost_details": {
+    "cost_usd": 0.002575,
+    "model": "gemini-2.5-flash",
+    "pricing_source": "model_tier_pricing",
+    "prompt_tokens": 1500,
+    "candidate_tokens": 850,
+    "total_tokens": 2350,
+    "input_rate_per_1m_usd": 0.30,
+    "output_rate_per_1m_usd": 2.50,
+    "execution_time_ms": 2450,
+    "execution_time_seconds": 2.45,
+    "calculation_formula": "(1500 input * $0.30/1M) + (850 output * $2.50/1M) = $0.002575"
+  }
+}
+```
+All step logs in `steps` and batch items also include their respective `cost_usd` and `cost_details`.
+
+
+

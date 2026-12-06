@@ -209,12 +209,22 @@ class VideoDescReq(BaseModel):
 class LyricsRequest(BaseModel):
     topic: str = ""
     language: str = "Hindi"
-    commasepgenre: str
+    commasepgenre: Optional[str] = ""
     existingLyrics: bool = False
+    lyrics: Optional[str] = None
+    style: Optional[str] = None
+    audio_prompt: Optional[str] = None
     music_model: Optional[str] = None
     music_model_id: Optional[str] = None
     video_model: Optional[str] = None
     video_model_id: Optional[str] = None
+
+
+class PrettifyLyricsRequest(BaseModel):
+    lyrics: str
+    music_model: Optional[str] = None
+    language: Optional[str] = "Hindi"
+    execution_id: Optional[str] = None
 
 
 class LyricsBatchRequest(BaseModel):
@@ -723,7 +733,26 @@ async def generate_lyrics_with_gemini(request: LyricsBatchRequest):
             for req in chunk:
                 # Resolve model-specific prompting strategy
                 strategy = get_music_model_strategy(req.music_model)
+                user_style = (req.audio_prompt or req.style or "").strip()
+                user_lyrics = (req.lyrics or "").strip()
                 print(f"Using music model strategy: {strategy['model_type']} for topic: {req.topic}")
+
+                # If user already provided both lyrics and audio_prompt/style, preserve both without overwriting
+                if user_lyrics and user_style:
+                    item_total_cost, item_cost_details = build_cost_details(0, 0, 0.0)
+                    results.append({
+                        "status": "success",
+                        "topic": req.topic,
+                        "language": req.language,
+                        "lyrics": user_lyrics,
+                        "style": user_style,
+                        "audio_prompt": user_style,
+                        "music_model": req.music_model,
+                        "video_model": req.video_model,
+                        "cost_usd": item_total_cost,
+                        "cost_details": item_cost_details
+                    })
+                    continue
 
                 if req.existingLyrics:
                     print(f"Getting existing lyrics")
@@ -745,28 +774,36 @@ async def generate_lyrics_with_gemini(request: LyricsBatchRequest):
                         """)
 
                     try:
-                        raw_lyrics_styles, item_cost, item_cost_details = call_gemini_with_cost(prompt, system_instruction)
-                        lyrics_styles = raw_lyrics_styles + "["
-                        patterns = {
-                            "summary": r"\[SUMMARY\](.*?)\[",
-                            "lyrics": r"\[LYRICS\](.*?)\[",
-                            "style": r"\[STYLE\](.*?)\["
-                        }
+                        if user_lyrics:
+                            final_lyrics = user_lyrics
+                            item_cost, item_cost_details = build_cost_details(0, 0, 0.0)
+                        else:
+                            raw_lyrics_styles, item_cost, item_cost_details = call_gemini_with_cost(prompt, system_instruction)
+                            lyrics_styles = raw_lyrics_styles + "["
+                            patterns = {
+                                "summary": r"\[SUMMARY\](.*?)\[",
+                                "lyrics": r"\[LYRICS\](.*?)\[",
+                                "style": r"\[STYLE\](.*?)\["
+                            }
 
-                        print(f"LYRICS STYLES GENERATED ----> \n {lyrics_styles}")
+                            print(f"LYRICS STYLES GENERATED ----> \n {lyrics_styles}")
 
-                        result = {}
-                        for key, pattern in patterns.items():
-                            match = re.search(pattern, lyrics_styles, re.DOTALL | re.IGNORECASE)
-                            result[key] = match.group(1).strip() if match else None
+                            result = {}
+                            for key, pattern in patterns.items():
+                                match = re.search(pattern, lyrics_styles, re.DOTALL | re.IGNORECASE)
+                                result[key] = match.group(1).strip() if match else None
 
-                        print(f"""Lyrics generated {result["lyrics"]}""")
-                        print(f"""Styles generated {result["style"]}""")
+                            print(f"""Lyrics generated {result["lyrics"]}""")
+                            print(f"""Styles generated {result["style"]}""")
 
-                        splitted_lyrics = list(filter(None, re.split(r'[ ,;]+', str(result["lyrics"]))))
+                            splitted_lyrics = list(filter(None, re.split(r'[ ,;]+', str(result["lyrics"]))))
 
-                        if len(splitted_lyrics) < 5:
-                            result["lyrics"] = (result["lyrics"] + ".") * 11
+                            if len(splitted_lyrics) < 5:
+                                result["lyrics"] = (result["lyrics"] + ".") * 11
+
+                            final_lyrics = result["lyrics"]
+
+                        final_style = user_style if user_style else result.get("style")
 
                         batch_total_cost += item_cost
                         batch_prompt_tokens += item_cost_details.get("prompt_tokens", 0)
@@ -777,8 +814,9 @@ async def generate_lyrics_with_gemini(request: LyricsBatchRequest):
                                 "status": "success",
                                 "topic": req.topic,
                                 "language": req.language,
-                                "lyrics": result["lyrics"],
-                                "style": result["style"],
+                                "lyrics": final_lyrics,
+                                "style": final_style,
+                                "audio_prompt": final_style,
                                 "music_model": req.music_model,
                                 "video_model": req.video_model,
                                 "cost_usd": item_cost,
@@ -807,77 +845,87 @@ async def generate_lyrics_with_gemini(request: LyricsBatchRequest):
                                 "steps": [step_info]}
 
                 else:
-                    print(f"Generating more than 700 character summary in {req.language} about {req.topic}...")
-
-                    system_prompt = (
-                        f"Generate summary about '{req.topic}' "
-                        f"in the {req.language} language. Generate summary in more than 700 characters"
-                        f"Should have mixture of complex and simple words.\n"
-                    )
-
-                    system_instruction = ("You are a professional hit-making songwriter. Ensure summary is "
-                                          "emotional, catchy, goosebumps.")
-
                     try:
-                        summary, cost_sum, details_sum = call_gemini_with_cost(system_prompt, system_instruction)
-                        print(f"summary generated {summary}")
+                        if user_lyrics:
+                            lyrics = user_lyrics
+                            details_sum = {"prompt_tokens": 0, "candidate_tokens": 0, "total_tokens": 0, "execution_time_seconds": 0.0}
+                            details_lyr = {"prompt_tokens": 0, "candidate_tokens": 0, "total_tokens": 0, "execution_time_seconds": 0.0}
+                        else:
+                            print(f"Generating more than 700 character summary in {req.language} about {req.topic}...")
 
-                    except Exception as e:
-                        dynamo_logger.log_technical(STAGE_NAME, step_name, "ERROR",
-                                                     f"Error generating summary for topic '{req.topic}': {e}",
-                                                     details=traceback.format_exc())
-                        fail_log = dynamo_logger.log_abstract(STAGE_NAME, step_name, "FAILED",
-                                                              f"Error generating summary: {e}", execution_id=exec_id)
-                        step_info = {
-                            "abstract_log_id": fail_log.get("log_id") if fail_log else "",
-                            "stage": STAGE_NAME,
-                            "step": step_name,
-                            "status": "FAILED",
-                            "message": f"Error generating summary: {e}",
-                            "execution_id": exec_id,
-                            "timestamp": fail_log.get(
-                                "timestamp") if fail_log else datetime.datetime.utcnow().isoformat() + "Z"
-                        }
-                        return {"stage": STAGE_NAME, "step": step_name, "status": "error", "message": str(e),
-                                "steps": [step_info]}
+                            system_prompt = (
+                                f"Generate summary about '{req.topic}' "
+                                f"in the {req.language} language. Generate summary in more than 700 characters"
+                                f"Should have mixture of complex and simple words.\n"
+                            )
 
-                    print(f"Generating a minimum 2-minute {req.language} song about {req.topic} for model {strategy['model_type']}...")
-                    system_instruction = (
-                        f"""
-                        You are a professional hit-making songwriter and AI music prompting specialist.
-                        Write lyrics that are devotional, emotional, catchy, with goosebump-inducing phrasing.
-                        {strategy['tag_instruction']}
-                        Ensure consistent structured rhyme and natural musicality.
-                        """)
-                    prompt = (
-                        f"""
-                            Analyze the provided summary:
-                            {summary}
+                            system_instruction = ("You are a professional hit-making songwriter. Ensure summary is "
+                                                  "emotional, catchy, goosebumps.")
 
-                            Write a complete, structured song in {req.language} language relying heavily on a rich mixture of devotional words that follow rhythm and rhyme glorifying the deity.
-                            Target Section Layout: {strategy['section_tags_style']}.
-                            Strict formatting requirement:
-                            {strategy['tag_instruction']}
-                            Only return the lyrics with section markers. Do not include introductory or concluding conversational prose.
-                        """
-                    )
+                            try:
+                                summary, cost_sum, details_sum = call_gemini_with_cost(system_prompt, system_instruction)
+                                print(f"summary generated {summary}")
 
-                    try:
-                        lyrics, cost_lyr, details_lyr = call_gemini_with_cost(prompt, system_instruction)
-                        print(f"LYRICS \n {lyrics}")
+                            except Exception as e:
+                                dynamo_logger.log_technical(STAGE_NAME, step_name, "ERROR",
+                                                             f"Error generating summary for topic '{req.topic}': {e}",
+                                                             details=traceback.format_exc())
+                                fail_log = dynamo_logger.log_abstract(STAGE_NAME, step_name, "FAILED",
+                                                                      f"Error generating summary: {e}", execution_id=exec_id)
+                                step_info = {
+                                    "abstract_log_id": fail_log.get("log_id") if fail_log else "",
+                                    "stage": STAGE_NAME,
+                                    "step": step_name,
+                                    "status": "FAILED",
+                                    "message": f"Error generating summary: {e}",
+                                    "execution_id": exec_id,
+                                    "timestamp": fail_log.get(
+                                        "timestamp") if fail_log else datetime.datetime.utcnow().isoformat() + "Z"
+                                }
+                                return {"stage": STAGE_NAME, "step": step_name, "status": "error", "message": str(e),
+                                        "steps": [step_info]}
 
-                        prompt_style = (
-                            f"Given the devotional {req.language} lyrics below:\n{lyrics}\n\n"
-                            f"Generate the musical style/caption for AI music generation based on the following instruction:\n"
-                            f"{strategy['style_instruction']}\n"
-                            f"Base it on traditional Indian devotional and modern spiritual soundscapes. Output only the style string."
-                        )
-                        system_instruction_style = (
-                            "You are a music AI prompt engineering expert. Output only the requested style string without commentary."
-                        )
+                            print(f"Generating a minimum 2-minute {req.language} song about {req.topic} for model {strategy['model_type']}...")
+                            system_instruction = (
+                                f"""
+                                You are a professional hit-making songwriter and AI music prompting specialist.
+                                Write lyrics that are devotional, emotional, catchy, with goosebump-inducing phrasing.
+                                {strategy['tag_instruction']}
+                                Ensure consistent structured rhyme and natural musicality.
+                                """)
+                            prompt = (
+                                f"""
+                                    Analyze the provided summary:
+                                    {summary}
 
-                        styles_generated, cost_sty, details_sty = call_gemini_with_cost(prompt_style, system_instruction_style)
-                        print(f"Styles generated: {styles_generated}")
+                                    Write a complete, structured song in {req.language} language relying heavily on a rich mixture of devotional words that follow rhythm and rhyme glorifying the deity.
+                                    Target Section Layout: {strategy['section_tags_style']}.
+                                    Strict formatting requirement:
+                                    {strategy['tag_instruction']}
+                                    Only return the lyrics with section markers. Do not include introductory or concluding conversational prose.
+                                """
+                            )
+
+                            lyrics, cost_lyr, details_lyr = call_gemini_with_cost(prompt, system_instruction)
+                            print(f"LYRICS \n {lyrics}")
+
+                        if user_style:
+                            styles_generated = user_style
+                            details_sty = {"prompt_tokens": 0, "candidate_tokens": 0, "total_tokens": 0, "execution_time_seconds": 0.0}
+                            print(f"Preserving user-provided style/audio_prompt: {styles_generated}")
+                        else:
+                            prompt_style = (
+                                f"Given the devotional {req.language} lyrics below:\n{lyrics}\n\n"
+                                f"Generate the musical style/caption for AI music generation based on the following instruction:\n"
+                                f"{strategy['style_instruction']}\n"
+                                f"Base it on traditional Indian devotional and modern spiritual soundscapes. Output only the style string."
+                            )
+                            system_instruction_style = (
+                                "You are a music AI prompt engineering expert. Output only the requested style string without commentary."
+                            )
+
+                            styles_generated, cost_sty, details_sty = call_gemini_with_cost(prompt_style, system_instruction_style)
+                            print(f"Styles generated: {styles_generated}")
 
                         item_total_tokens = details_sum.get("total_tokens", 0) + details_lyr.get("total_tokens", 0) + details_sty.get("total_tokens", 0)
                         item_prompt_tokens = details_sum.get("prompt_tokens", 0) + details_lyr.get("prompt_tokens", 0) + details_sty.get("prompt_tokens", 0)
@@ -895,6 +943,7 @@ async def generate_lyrics_with_gemini(request: LyricsBatchRequest):
                             "language": req.language,
                             "lyrics": lyrics,
                             "style": styles_generated,
+                            "audio_prompt": styles_generated,
                             "music_model": req.music_model,
                             "video_model": req.video_model,
                             "cost_usd": item_total_cost,
@@ -959,6 +1008,83 @@ async def generate_lyrics_with_gemini(request: LyricsBatchRequest):
         dynamo_logger.log_abstract(STAGE_NAME, step_name, "FAILED", f"Failed lyrics generation batch: {e}",
                                    execution_id=exec_id)
         dynamo_logger.log_technical(STAGE_NAME, step_name, "ERROR", f"Exception in generate_lyrics_with_gemini: {e}",
+                                    details=traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/prettify/lyrics")
+async def prettify_lyrics(req: PrettifyLyricsRequest):
+    """
+    Lightweight lyrics prettifier that formats user-provided lyrics into
+    [Verse], [Chorus], [Bridge] (or model-specific) sections without altering any words.
+    """
+    step_name = "PRETTIFY_LYRICS"
+    exec_id = req.execution_id or f"generation_{datetime.datetime.utcnow().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
+
+    if not req.lyrics or not req.lyrics.strip():
+        raise HTTPException(status_code=400, detail="Lyrics cannot be empty.")
+
+    dynamo_logger.log_abstract(STAGE_NAME, step_name, "STARTED",
+                               "Started prettifying user-provided lyrics into song sections",
+                               execution_id=exec_id)
+
+    try:
+        strategy = get_music_model_strategy(req.music_model)
+        section_tags = strategy["section_tags_style"] if req.music_model else "[Verse], [Chorus], [Bridge], [Outro]"
+
+        system_instruction = (
+            "You are a precision lyrics formatter. Your ONLY job is to organize the user's existing lyrics "
+            "into clean musical sections.\n"
+            "CRITICAL RULES:\n"
+            "1. DO NOT alter, rewrite, translate, paraphrase, add, or remove ANY words from the user's lyrics.\n"
+            "2. Preserve every word, spelling, punctuation, and language exactly as provided.\n"
+            f"3. Insert appropriate section headers on their own dedicated lines using: {section_tags}.\n"
+            "4. Separate sections cleanly with a blank line.\n"
+            "5. Output ONLY the formatted lyrics text. Do NOT include markdown code blocks, explanations, or extra text."
+        )
+
+        prompt = (
+            f"Format the following {req.language} lyrics into structured sections ({section_tags}) "
+            "without changing a single word:\n\n"
+            f"{req.lyrics}"
+        )
+
+        formatted_text, cost_usd, cost_details = call_gemini_with_cost(prompt, system_instruction)
+        cleaned_lyrics = re.sub(r'^```[a-zA-Z]*\n?|```$', '', formatted_text.strip()).strip()
+
+        comp_log = dynamo_logger.log_abstract(STAGE_NAME, step_name, "COMPLETED",
+                                              "Prettified lyrics into structured sections successfully",
+                                              execution_id=exec_id)
+        dynamo_logger.log_technical(STAGE_NAME, step_name, "INFO",
+                                    f"Prettified lyrics completed (model={strategy['model_type']})")
+
+        step_info = {
+            "abstract_log_id": comp_log.get("log_id") if comp_log else "",
+            "stage": STAGE_NAME,
+            "step": step_name,
+            "status": "COMPLETED",
+            "message": "Prettified lyrics into structured sections successfully",
+            "execution_id": exec_id,
+            "cost_usd": cost_usd,
+            "cost_details": cost_details,
+            "timestamp": comp_log.get("timestamp") if comp_log else datetime.datetime.utcnow().isoformat() + "Z"
+        }
+
+        return {
+            "stage": STAGE_NAME,
+            "step": step_name,
+            "status": "completed",
+            "lyrics": cleaned_lyrics,
+            "prettified_lyrics": cleaned_lyrics,
+            "music_model": req.music_model,
+            "cost_usd": cost_usd,
+            "cost_details": cost_details,
+            "steps": [step_info]
+        }
+    except Exception as e:
+        dynamo_logger.log_abstract(STAGE_NAME, step_name, "FAILED", f"Failed to prettify lyrics: {e}",
+                                   execution_id=exec_id)
+        dynamo_logger.log_technical(STAGE_NAME, step_name, "ERROR", f"Exception in prettify_lyrics: {e}",
                                     details=traceback.format_exc())
         raise HTTPException(status_code=500, detail=str(e))
 
