@@ -212,6 +212,7 @@ class LyricsRequest(BaseModel):
     commasepgenre: Optional[str] = ""
     existingLyrics: bool = False
     lyrics: Optional[str] = None
+    prettify: bool = False
     style: Optional[str] = None
     audio_prompt: Optional[str] = None
     music_model: Optional[str] = None
@@ -711,6 +712,76 @@ async def generate_seo_tags(req: TagRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+_SECTION_NAME = r"(?:Intro|Outro|Bridge|Chorus|Pre-Chorus|Post-Chorus|Instrumental|Solo|Verse(?:\s*\d+)?)"
+_SECTION_HEADER_RE = re.compile(
+    rf"^\s*(?:\[({_SECTION_NAME})\]|#\s*({_SECTION_NAME})\s*#|\*\*\s*({_SECTION_NAME})\s*:?\s*\*\*|({_SECTION_NAME})\s*:)\s*(.*)$",
+    re.IGNORECASE,
+)
+
+
+def format_lyrics_sections(lyrics_text: Optional[str]) -> Optional[str]:
+    """
+    Normalizes section headers ([Verse 1], [Chorus], [Bridge], [Outro], etc.)
+    so every header sits on its own line with a blank line (double newline)
+    separating sections, without altering any lyric words.
+    """
+    if not lyrics_text:
+        return lyrics_text
+
+    normalized_lines = []
+    for raw_line in lyrics_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        match = _SECTION_HEADER_RE.match(raw_line)
+        if match:
+            header_raw = next(g for g in match.groups()[:4] if g is not None).strip()
+            trailing = match.group(5).strip()
+            header = f"[{header_raw}]"
+            if normalized_lines and normalized_lines[-1] != "":
+                normalized_lines.append("")
+            normalized_lines.append(header)
+            if trailing:
+                normalized_lines.append(trailing)
+        else:
+            normalized_lines.append(raw_line.rstrip())
+
+    result = "\n".join(normalized_lines).strip()
+    result = re.sub(r"\n{3,}", "\n\n", result)
+    return result
+
+
+def _prettify_lyrics_with_gemini(
+    lyrics_text: str,
+    language: str = "Hindi",
+    music_model: Optional[str] = None,
+) -> Tuple[str, float, Dict[str, Any]]:
+    """
+    Formats user-provided lyrics into [Verse 1], [Chorus], [Bridge], [Outro]
+    (or model-specific) sections without altering any words.
+    """
+    strategy = get_music_model_strategy(music_model)
+    section_tags = strategy["section_tags_style"] if music_model else "[Verse 1], [Chorus], [Bridge], [Outro]"
+
+    system_instruction = (
+        "You are a precision lyrics formatter. Your ONLY job is to organize the user's existing lyrics "
+        "into clean musical sections.\n"
+        "CRITICAL RULES:\n"
+        "1. DO NOT alter, rewrite, translate, paraphrase, add, or remove ANY words from the user's lyrics.\n"
+        "2. Preserve every word, spelling, punctuation, and language exactly as provided.\n"
+        f"3. Insert appropriate section headers on their own dedicated lines using: {section_tags}.\n"
+        "4. Separate sections cleanly with a blank line (double newline).\n"
+        "5. Output ONLY the formatted lyrics text. Do NOT include markdown code blocks, explanations, or extra text."
+    )
+
+    prompt = (
+        f"Format the following {language} lyrics into structured sections ({section_tags}) "
+        "without changing a single word:\n\n"
+        f"{lyrics_text}"
+    )
+
+    formatted_text, cost_usd, cost_details = call_gemini_with_cost(prompt, system_instruction)
+    cleaned_lyrics = re.sub(r'^```[a-zA-Z]*\n?|```$', '', formatted_text.strip()).strip()
+    return format_lyrics_sections(cleaned_lyrics), cost_usd, cost_details
+
+
 # v2 lyrics
 @app.post("/generate/lyrics")
 async def generate_lyrics_with_gemini(request: LyricsBatchRequest):
@@ -739,12 +810,21 @@ async def generate_lyrics_with_gemini(request: LyricsBatchRequest):
 
                 # If user already provided both lyrics and audio_prompt/style, preserve both without overwriting
                 if user_lyrics and user_style:
-                    item_total_cost, item_cost_details = build_cost_details(0, 0, 0.0)
+                    if req.prettify:
+                        formatted_lyrics, item_total_cost, item_cost_details = _prettify_lyrics_with_gemini(
+                            user_lyrics, req.language, req.music_model
+                        )
+                        batch_total_cost += item_total_cost
+                        batch_prompt_tokens += item_cost_details.get("prompt_tokens", 0)
+                        batch_candidate_tokens += item_cost_details.get("candidate_tokens", 0)
+                    else:
+                        formatted_lyrics = format_lyrics_sections(user_lyrics)
+                        item_total_cost, item_cost_details = build_cost_details(0, 0, 0.0)
                     results.append({
                         "status": "success",
                         "topic": req.topic,
                         "language": req.language,
-                        "lyrics": user_lyrics,
+                        "lyrics": formatted_lyrics,
                         "style": user_style,
                         "audio_prompt": user_style,
                         "music_model": req.music_model,
@@ -774,9 +854,15 @@ async def generate_lyrics_with_gemini(request: LyricsBatchRequest):
                         """)
 
                     try:
+                        result = {}
                         if user_lyrics:
-                            final_lyrics = user_lyrics
-                            item_cost, item_cost_details = build_cost_details(0, 0, 0.0)
+                            if req.prettify:
+                                final_lyrics, item_cost, item_cost_details = _prettify_lyrics_with_gemini(
+                                    user_lyrics, req.language, req.music_model
+                                )
+                            else:
+                                final_lyrics = format_lyrics_sections(user_lyrics)
+                                item_cost, item_cost_details = build_cost_details(0, 0, 0.0)
                         else:
                             raw_lyrics_styles, item_cost, item_cost_details = call_gemini_with_cost(prompt, system_instruction)
                             lyrics_styles = raw_lyrics_styles + "["
@@ -788,7 +874,6 @@ async def generate_lyrics_with_gemini(request: LyricsBatchRequest):
 
                             print(f"LYRICS STYLES GENERATED ----> \n {lyrics_styles}")
 
-                            result = {}
                             for key, pattern in patterns.items():
                                 match = re.search(pattern, lyrics_styles, re.DOTALL | re.IGNORECASE)
                                 result[key] = match.group(1).strip() if match else None
@@ -801,9 +886,28 @@ async def generate_lyrics_with_gemini(request: LyricsBatchRequest):
                             if len(splitted_lyrics) < 5:
                                 result["lyrics"] = (result["lyrics"] + ".") * 11
 
-                            final_lyrics = result["lyrics"]
+                            final_lyrics = format_lyrics_sections(result["lyrics"])
 
-                        final_style = user_style if user_style else result.get("style")
+                        if user_style:
+                            final_style = user_style
+                        elif result.get("style"):
+                            final_style = result.get("style")
+                        else:
+                            prompt_style = (
+                                f"Given the devotional {req.language} lyrics below:\n{final_lyrics}\n\n"
+                                f"Generate the musical style/caption for AI music generation based on the following instruction:\n"
+                                f"{strategy['style_instruction']}\n"
+                                f"Base it on traditional Indian devotional and modern spiritual soundscapes. Output only the style string."
+                            )
+                            system_instruction_style = (
+                                "You are a music AI prompt engineering expert. Output only the requested style string without commentary."
+                            )
+                            final_style, sty_cost, sty_details = call_gemini_with_cost(prompt_style, system_instruction_style)
+                            item_cost, item_cost_details = build_cost_details(
+                                item_cost_details.get("prompt_tokens", 0) + sty_details.get("prompt_tokens", 0),
+                                item_cost_details.get("candidate_tokens", 0) + sty_details.get("candidate_tokens", 0),
+                                item_cost_details.get("execution_time_seconds", 0.0) + sty_details.get("execution_time_seconds", 0.0),
+                            )
 
                         batch_total_cost += item_cost
                         batch_prompt_tokens += item_cost_details.get("prompt_tokens", 0)
@@ -847,9 +951,14 @@ async def generate_lyrics_with_gemini(request: LyricsBatchRequest):
                 else:
                     try:
                         if user_lyrics:
-                            lyrics = user_lyrics
                             details_sum = {"prompt_tokens": 0, "candidate_tokens": 0, "total_tokens": 0, "execution_time_seconds": 0.0}
-                            details_lyr = {"prompt_tokens": 0, "candidate_tokens": 0, "total_tokens": 0, "execution_time_seconds": 0.0}
+                            if req.prettify:
+                                lyrics, _, details_lyr = _prettify_lyrics_with_gemini(
+                                    user_lyrics, req.language, req.music_model
+                                )
+                            else:
+                                lyrics = format_lyrics_sections(user_lyrics)
+                                details_lyr = {"prompt_tokens": 0, "candidate_tokens": 0, "total_tokens": 0, "execution_time_seconds": 0.0}
                         else:
                             print(f"Generating more than 700 character summary in {req.language} about {req.topic}...")
 
@@ -907,6 +1016,7 @@ async def generate_lyrics_with_gemini(request: LyricsBatchRequest):
                             )
 
                             lyrics, cost_lyr, details_lyr = call_gemini_with_cost(prompt, system_instruction)
+                            lyrics = format_lyrics_sections(lyrics)
                             print(f"LYRICS \n {lyrics}")
 
                         if user_style:
@@ -1030,27 +1140,9 @@ async def prettify_lyrics(req: PrettifyLyricsRequest):
 
     try:
         strategy = get_music_model_strategy(req.music_model)
-        section_tags = strategy["section_tags_style"] if req.music_model else "[Verse], [Chorus], [Bridge], [Outro]"
-
-        system_instruction = (
-            "You are a precision lyrics formatter. Your ONLY job is to organize the user's existing lyrics "
-            "into clean musical sections.\n"
-            "CRITICAL RULES:\n"
-            "1. DO NOT alter, rewrite, translate, paraphrase, add, or remove ANY words from the user's lyrics.\n"
-            "2. Preserve every word, spelling, punctuation, and language exactly as provided.\n"
-            f"3. Insert appropriate section headers on their own dedicated lines using: {section_tags}.\n"
-            "4. Separate sections cleanly with a blank line.\n"
-            "5. Output ONLY the formatted lyrics text. Do NOT include markdown code blocks, explanations, or extra text."
+        cleaned_lyrics, cost_usd, cost_details = _prettify_lyrics_with_gemini(
+            req.lyrics, req.language or "Hindi", req.music_model
         )
-
-        prompt = (
-            f"Format the following {req.language} lyrics into structured sections ({section_tags}) "
-            "without changing a single word:\n\n"
-            f"{req.lyrics}"
-        )
-
-        formatted_text, cost_usd, cost_details = call_gemini_with_cost(prompt, system_instruction)
-        cleaned_lyrics = re.sub(r'^```[a-zA-Z]*\n?|```$', '', formatted_text.strip()).strip()
 
         comp_log = dynamo_logger.log_abstract(STAGE_NAME, step_name, "COMPLETED",
                                               "Prettified lyrics into structured sections successfully",
